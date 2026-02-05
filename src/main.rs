@@ -9,8 +9,8 @@ use state::AppState;
 async fn main() -> std::io::Result<()> {
     println!("OTA Server starting on http://127.0.0.1:8080");
 
-    // 创建共享状态
-    let app_state = web::Data::new(AppState::new());
+    // 异步初始化数据库
+    let app_state = web::Data::new(AppState::new().await);
 
     HttpServer::new(move || {
         App::new()
@@ -20,6 +20,9 @@ async fn main() -> std::io::Result<()> {
             .route("/api/progress", web::post().to(handlers::report_progress))
             .route("/api/result", web::post().to(handlers::report_result))
             .route("/firmwares/{filename}", web::get().to(handlers::download_firmware))
+            .route("/admin/firmwares", web::post().to(handlers::admin::add_firmware))
+            .route("/admin/firmwares", web::get().to(handlers::admin::list_firmwares))
+            .route("/admin/scan", web::post().to(handlers::admin::trigger_scan))
     })
         .bind("127.0.0.1:8080")?
         .run()

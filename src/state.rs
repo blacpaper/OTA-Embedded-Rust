@@ -1,33 +1,104 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-use crate::models::{Device, FirmwareVersion};
+use sqlx::{query_as, Pool, Sqlite};
+use sqlx::sqlite::SqlitePoolOptions;
+use std::fs;
+use regex::Regex;
 
-// 应用状态 （暂时使用内存存储，后期改到数据库上）
+// 应用状态
 pub struct AppState {
-    // 存储设备信息 device_id -> Device
-    pub devices: Mutex<HashMap<String, Device>>,
-    // 存储Token到device_id的映射：token -> device_id
-    pub tokens: Mutex<HashMap<String, String>>,
-    // 可用固件版本列表
-    pub firmware: Mutex<Vec<FirmwareVersion>>,
+    // 数据库连接池
+    pub db: Pool<Sqlite>,
 }
 
 impl AppState {
-    pub fn new() -> Self {
-        let mut firmwares = Vec::new();
-        
-        // 预置一个固件版本 （后期转到数据库）
-        firmwares.push(FirmwareVersion{
-            version: "1.0.3".to_string(),
-            download_path: "/firmwares/v1.0.3.bin".to_string(),
-            release_notes: "修复部分已知问题，提升稳定性".to_string(),
-            min_old_version: "1.0.0".to_string(),
-        });
-        
-        Self {
-            devices: Mutex::new(HashMap::new()),
-            tokens: Mutex::new(HashMap::new()),
-            firmware: Mutex::new(firmwares),
+    pub async fn new() -> Self {
+        // 创建数据库连接池
+        let db = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect("sqlite:ota.db")
+            .await
+            .expect("Can't connect to database");
+
+        // 执行初始化脚本
+        sqlx::query(include_str!("../migrations/001_init.sql"))
+            .execute(&db)
+            .await
+            .expect("Failed to initialize database");
+
+        let state = Self { db };
+
+        // 启动实时自动扫描
+        match state.scan_firmwares().await {
+            Ok(n) => println!("扫描完成，新增 {} 个固件", n),
+            Err(e) => println!("扫描失败: {}", e),
         }
+
+        // // 插入默认固件
+        // let _ = sqlx::query(
+        //     "INSERT OR IGNORE INTO firmwares (version, download_path, release_notes, min_old_version)
+        //      VALUES ('1.0.3', '/firmwares/v1.0.3.bin', '修复部分已知问题', '1.0.0')")
+        //     .execute(&db)
+        //     .await;
+
+        println!("Database initialized");
+
+        state
+    }
+
+    pub async fn scan_firmwares(&self) -> Result<u64, sqlx::Error> {
+        let mut added = 0;
+        let firmware_dir = "./firmwares";
+
+        let re = Regex::new(r"v?(\d+\.\d+\.\d+).*\.bin$").unwrap();
+
+        let entries = match fs::read_dir(firmware_dir) {
+            Ok(e) => e,
+            Err(e) => {
+                println!("无法读取目录 {}: {}", firmware_dir, e);
+                return Ok(0);
+            }
+        };
+
+        for entry in entries.flatten() {
+            let filename = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+
+            if !path.is_file() || !filename.ends_with(".bin") {
+                continue;
+            }
+
+            let version = match re.captures(&filename) {
+                Some(m) => m.get(1).unwrap().as_str().to_string(),
+                None => {
+                    println!("跳过无法解析版本的文件: {}", filename);
+                    continue;
+                }
+            };
+
+            // 检查是否已存在
+            let exists: Option<(i64, )> = sqlx::query_as(
+                "SELECT id FROM firmwares WHERE version = ?"
+            )
+                .bind(&version)
+                .fetch_optional(&self.db)
+                .await?;
+
+            if exists.is_none() {
+                sqlx::query(
+                    "INSERT INTO firmwares (version, download_path, release_notes, min_old_version)
+                     VALUES (?, ?, ?, ?)"
+                )
+                    .bind(&version)
+                    .bind(format!("/firmwares/{}", filename))
+                    .bind(format!("自动扫描添加: {}", filename))
+                    .bind("1.0.0")
+                    .execute(&self.db)
+                    .await?;
+
+                println!("自动添加固件: {} -> 版本 {}", filename, version);
+                added += 1;
+            }
+        }
+
+        Ok(added)
     }
 }

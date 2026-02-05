@@ -1,8 +1,10 @@
-use actix_web::{web, HttpResponse, Resource, Responder, HttpRequest, http::header};
+pub mod admin;
+
+use actix_web::{web, HttpResponse, Responder, HttpRequest, http::header};
 use actix_files::NamedFile;
 use std::path::{ PathBuf};
-use chrono::Utc;
-use crate::models::{RegisterRequest, RegisterResponse, Device, CheckUpdateQuery, UpdateInfo, ProgressRequest, ResultRequest, ApiResponse};
+use sqlx::Row;
+use crate::models::*;
 use crate::state::AppState;
 
 // 设备注册  Post  /api/register
@@ -13,29 +15,51 @@ pub async fn register_device(
     let device_id = body.device_id.clone();
 
     // 检查设备是否已注册
-    let mut devices = state.devices.lock().unwrap();
-    let mut tokens = state.tokens.lock().unwrap();
+    let existing: Option<(String, )> = sqlx::query_as(
+        "SELECT token FROM devices WHERE device_id = ?"
+    )
+        .bind(&device_id)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
 
-    // 若设备存在，返回已有token
-    if let Some(existing) = devices.get(&device_id) {
-        return HttpResponse::Ok().json(RegisterResponse{
-                token: existing.token.clone(),
-                message: "Device already exists".to_string(),
-            });
+    if let Some((token, )) = existing {
+        return HttpResponse::Ok().json(RegisterResponse {
+            token,
+            message: "Device already exists".to_string(),
+        });
     }
 
     // 创建新设备
     let device = Device::new(device_id.clone());
     let token = device.token.clone();
 
-    // 保存映射关系
-    tokens.insert(token.clone(), device_id.clone());
-    devices.insert(device_id, device);
+    // 插入数据库
+    let result = sqlx::query(
+        "INSERT INTO devices (device_id, token, current_version) VALUES (?, ?, ?)"
+    )
+        .bind(&device_id)
+        .bind(&token)
+        .bind(&device.current_version)
+        .execute(&state.db)
+        .await;
 
-    HttpResponse::Ok().json(RegisterResponse {
-        token,
-        message: "Device registered successfully".to_string(),
-    })
+    match result {
+        Ok(_) => {
+            println!("New device created: {}", &device_id);
+            HttpResponse::Ok().json(RegisterResponse {
+                token,
+                message: "Successfully created new device".to_string(),
+            })
+        }
+        Err(e) => {
+            println!("Failed registration device: {}", e);
+            HttpResponse::InternalServerError().json(ApiResponse{
+                success: false,
+                message: "Database error".to_string(),
+            })
+        }
+    }
 }
 
 // 检查更新  GET  /api/check
@@ -43,36 +67,45 @@ pub async fn check_update(
     query: web::Query<CheckUpdateQuery>,
     state: web::Data<AppState>,
 ) -> impl Responder {
-    let device_id = query.device_id.clone();
-    let current_version = query.version.clone();
+    let device_id = &query.device_id;
+    let current_version = &query.version;
 
     // 1.检查设备是否已经注册
-    let devices = state.devices.lock().unwrap();
-    let device = match devices.get(&device_id) {
-        Some(d) => d,
-        None => {
-            return HttpResponse::NotFound().json(serde_json::json!({
-                "error": "Device not registered"
-            }));
-        }
-    };
+    let device_exists: Option<(String, )> = sqlx::query_as(
+        "SELECT device_id FROM devices WHERE device_id = ?"
+    )
+        .bind(device_id)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
+
+    if device_exists.is_none() {
+        return HttpResponse::NotFound().json(serde_json::json!({
+            "error": "Device not registered"
+        }));
+    }
 
     // 2.检查最新固件
-    let firmwares = state.firmware.lock().unwrap();
+    let firmware: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT version, download_path, release_notes
+         FROM firmwares
+         ORDER BY created_at DESC
+         LIMIT 1"
+    )
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
 
-    // 找最新版本的固件 （实际使用应该用语义化版本比较）
-    let latest = firmwares.iter().max_by_key(|f| &f.version);
-
-    let update_info = match latest {
-        Some(l) => {
+    let update_info = match firmware {
+        Some((latest_version, path, notes)) => {
             // 判断是否需要更新 （简单字符串比较，实际使用要换用 semver 库）
-            let has_update = l.version != current_version;
+            let has_update = latest_version != *current_version;
 
             UpdateInfo {
                 has_update,
-                version: if has_update { Some(l.version.clone()) } else { None },
-                download_url: if has_update { Some(format!("/firmwares/{}.bin", l.version)) } else { None },
-                release_notes: if has_update { Some(l.release_notes.clone()) } else { None },
+                version: if has_update { Some(latest_version.clone()) } else { None },
+                download_url: if has_update { Some(format!("/firmwares/{}.bin", latest_version.clone())) } else { None },
+                release_notes: if has_update { Some(notes) } else { None },
             }
         }
         None => UpdateInfo {
@@ -99,10 +132,25 @@ fn extract_token(req: &HttpRequest) -> Option<String> {
 }
 
 // 验证Token，返回对应的device_id
-fn verify_token(state: &AppState, token: &str) -> Option<String> {
-    let tokens = state.tokens.lock().unwrap();
-    tokens.get(token).cloned()
+async fn verify_token(state: &AppState, token: &str) -> Option<String> {
+    let result: Option<(String, )> = sqlx::query_as(
+        "SELECT device_id FROM devices WHERE token = ?"
+    )
+        .bind(token)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
+
+    result.map(|(id, )| id)
 }
+
+// 同步包装，用于非async
+// fn verify_token(state: &AppState, token: &str) -> Option<String> {
+//     // 注意：这里需要block_on，实际应该用async版本
+//     tokio::task::block_in_place(|| {
+//         tokio::runtime::Handle::current().block_on(verify_token_db(&state.db, token))
+//     })
+// }
 
 // 下载固件（带Token验证）  GET  /firmwares/{filename}
 pub async fn download_firmware(
@@ -110,45 +158,53 @@ pub async fn download_firmware(
     path: web::Path<String>,
     state: web::Data<AppState>,
 ) -> impl Responder {
-    // 1.提取并验证Token
+    // 1.提取Token
     let token = match extract_token(&req) {
         Some(token) => token,
         None => {
-            return HttpResponse::Unauthorized().json(serde_json::json!({
-                "error": "Missing or invalid Authorization token"
-            }));
+            return HttpResponse::Unauthorized().json(ApiResponse {
+                success: false,
+                message: "Missing token".to_string(),
+            });
         }
     };
 
     // 2.验证Token有效性
-    let device_id = match verify_token(&state, &token) {
+    let device_id = match verify_token(&state, &token).await {
         Some(device_id) => device_id,
         None => {
-            return HttpResponse::Unauthorized().json(serde_json::json!({
-                "error": "Invalid token"
-            }));
+            return HttpResponse::Unauthorized().json(ApiResponse {
+                success: false,
+                message: "Invalid token".to_string(),
+            });
         }
     };
 
     // 3.检查设备是否存在
-    let devices = state.devices.lock().unwrap();
-    let _device = match devices.get(&device_id) {
-        Some(d) => d,
-        None => {
-            return HttpResponse::NotFound().json(serde_json::json!({
-                "error": "Device not registered"
-            }));
-        }
-    };
+    let device: Option<(String,)> = sqlx::query_as(
+        "SELECT device_id FROM devices WHERE device_id = ?"
+    )
+        .bind(&device_id)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
+
+    if device.is_none() {
+        return HttpResponse::NotFound().json(ApiResponse {
+            success: false,
+            message: "Device not found".to_string(),
+        });
+    }
 
     // 4.构建文件路径（防止目录遍历攻击）
     let filename = path.into_inner();
 
     // 只允许 .bin 文件，且不含路径分隔符
     if !filename.ends_with(".bin") || filename.contains("/") || filename.contains("\\") {
-        return HttpResponse::NotFound().json(serde_json::json!({
-            "error": "Invalid filename"
-        }));
+        return HttpResponse::NotFound().json(ApiResponse {
+            success: false,
+            message: "Invalid filename".to_string(),
+        });
     }
 
     let file_path = PathBuf::from("firmwares").join(&filename);
@@ -161,9 +217,10 @@ pub async fn download_firmware(
             // 记录下载日志，更新设备状态
             file.into_response(&req)
         }
-        Err(_) => HttpResponse::NotFound().json(serde_json::json!({
-            "error": "File not found"
-        })),
+        Err(_) => HttpResponse::NotFound().json(ApiResponse {
+            success: false,
+            message: "Firmware file not found".to_string(),
+        }),
     }
 }
 
@@ -185,7 +242,7 @@ pub async fn report_progress(
     };
 
     // 2.验证Token是否匹配device_id
-    let token_device_id = match verify_token(&state, &token) {
+    let token_device_id = match verify_token(&state, &token).await {
         Some(device_id) => device_id,
         None => {
             return HttpResponse::Unauthorized().json(ApiResponse {
@@ -203,24 +260,42 @@ pub async fn report_progress(
     }
 
     // 3.更新设备进度
-    let mut devices = state.devices.lock().unwrap();
-    match devices.get_mut(&body.device_id) {
-        Some(device) => {
-            device.last_progress = Some(body.progress.clone());
-            device.last_status = Some(body.status.clone());
-            device.last_update_time = Some(Utc::now());
+    let result = sqlx::query(
+        "UPDATE devices
+         SET last_progress = ?, last_status = ?, last_update_time = CURRENT_TIMESTAMP
+         WHERE device_id = ?"
+    )
+        .bind(body.progress as i64)
+        .bind(&body.status)
+        .bind(&body.device_id)
+        .execute(&state.db)
+        .await;
 
-            println!("设备 {} 进度: {}% ({})", body.device_id, body.progress, body.status);
+    // 4.记录日志
+    let _ = sqlx::query(
+        "INSERT INTO update_logs (device_id, status, progress) VALUES (?, ?, ?)"
+    )
+        .bind(&body.device_id)
+        .bind(&body.status)
+        .bind(body.progress as i64)
+        .execute(&state.db)
+        .await;
 
+    match result {
+        Ok(_) => {
+            println!("{}: {}% ({})", body.device_id, body.progress, body.status);
             HttpResponse::Ok().json(ApiResponse {
                 success: true,
-                message: "Successfully recorded".to_string(),
+                message: "Progress recorded".to_string(),
             })
         }
-        None => HttpResponse::NotFound().json(ApiResponse {
-            success: false,
-            message: "Device not found".to_string(),
-        }),
+        Err(e) => {
+            println!("更新进度失败: {}", e);
+            HttpResponse::InternalServerError().json(ApiResponse {
+                success: false,
+                message: "Database error".to_string(),
+            })
+        }
     }
 }
 
@@ -232,64 +307,87 @@ pub async fn report_result(
 ) -> impl Responder {
     // 1.验证Token
     let token = match extract_token(&req) {
-        Some(token) => token,
-        None => {
-            return HttpResponse::Unauthorized().json(ApiResponse {
-                success: false,
-                message: "Missing token".to_string(),
-            });
-        }
+        Some(t) => t,
+        None => return HttpResponse::Unauthorized().json(ApiResponse {
+            success: false, message: "Missing token".to_string(),
+        }),
     };
 
-    let token_device_id = match verify_token(&state, &token) {
-        Some(device_id) => device_id,
-        None => {
-            return HttpResponse::Unauthorized().json(ApiResponse {
-                success: false,
-                message: "Invalid token".to_string(),
-            });
-        }
+    let token_device_id = match verify_token(&state, &token).await {
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().json(ApiResponse {
+            success: false, message: "Invalid token".to_string(),
+        }),
     };
 
     if token_device_id != body.device_id {
-        return HttpResponse::Unauthorized().json(ApiResponse {
-            success: false,
-            message: "Token does not match device_id".to_string(),
+        return HttpResponse::Forbidden().json(ApiResponse {
+            success: false, message: "Token mismatch".to_string(),
         });
     }
 
     // 2.更新设备状态和版本
-    let mut devices = state.devices.lock().unwrap();
-    match devices.get_mut(&body.device_id) {
-        Some(device) => {
-            if body.success {
-                // 升级成功：更新至当前版本
-                if let Some(ref new_ver) = body.new_version {
-                    device.current_version = Some(new_ver.clone());
-                }
-                device.last_status = Some("completed".to_string());
-                println!("设备 {} 升级成功 -> 版本 {}", body.device_id, body.new_version.as_deref().unwrap_or("unknown"));
-            } else {
-                // 升级失败
-                device.last_status = Some("failed".to_string());
-                println!("设备 {} 升级失败: {}", body.device_id, body.error_message.as_deref().unwrap_or("unknown"));
-            }
+    let status = if body.success { "completed" } else { "failed" };
 
-            device.last_update_time = Some(Utc::now());
-            device.last_progress = Some(100);
+    let result = if body.success {
+        sqlx::query(
+            "UPDATE devices
+             SET current_version = ?, last_status = ?, last_progress = 100, last_update_time = CURRENT_TIMESTAMP
+             WHERE device_id = ?"
+        )
+            .bind(&body.new_version)
+            .bind(status)
+            .bind(&body.device_id)
+            .execute(&state.db)
+            .await
+    } else {
+        sqlx::query(
+            "UPDATE devices
+             SET last_status = ?, last_update_time = CURRENT_TIMESTAMP
+             WHERE device_id = ?"
+        )
+            .bind(status)
+            .bind(&body.device_id)
+            .execute(&state.db)
+            .await
+    };
+
+    // 3. 记录结果日志
+    let _ = sqlx::query(
+        "INSERT INTO update_logs (device_id, from_version, to_version, status, error_message)
+         VALUES (?,
+                 (SELECT current_version FROM devices WHERE device_id = ?),
+                 ?, ?, ?)"
+    )
+        .bind(&body.device_id)
+        .bind(&body.device_id)
+        .bind(&body.new_version)
+        .bind(status)
+        .bind(&body.error_message)
+        .execute(&state.db)
+        .await;
+
+    match result {
+        Ok(_) => {
+            if body.success {
+                println!("{} 升级成功 -> {}", body.device_id,
+                         body.new_version.as_deref().unwrap_or("unknown"));
+            } else {
+                println!("{} 升级失败: {}", body.device_id,
+                         body.error_message.as_deref().unwrap_or("unknown"));
+            }
 
             HttpResponse::Ok().json(ApiResponse {
                 success: true,
-                message: if body.success {
-                    "Update completed recorded"
-                } else {
-                    "Update failure recorded"
-                }.to_string(),
+                message: if body.success { "Update completed" } else { "Update failed recorded" }.to_string(),
             })
         }
-        None => HttpResponse::NotFound().json(ApiResponse {
-            success: false,
-            message: "Device not found".to_string(),
-        }),
+        Err(e) => {
+            println!("记录结果失败: {}", e);
+            HttpResponse::InternalServerError().json(ApiResponse {
+                success: false,
+                message: "Database error".to_string(),
+            })
+        }
     }
 }

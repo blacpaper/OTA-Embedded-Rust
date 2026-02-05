@@ -11,3 +11,6 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.49.0", features = ["full"] }
 uuid = { version = "1.20.0", features = ["v4"] }
+sqlx = { version = "0.8.6", features = ["runtime-tokio-native-tls", "sqlite"] }
+sqlx-macros = "0.8.6"
+regex = "1.12.3"
