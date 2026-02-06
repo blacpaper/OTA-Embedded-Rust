@@ -2,7 +2,7 @@ pub mod admin;
 pub mod auth;
 
 use actix_web::{web, HttpResponse, Responder, HttpRequest, http::header};
-use actix_web::http::header::{CONTENT_RANGE, ACCEPT_RANGES};
+use actix_web::http::header::{CONTENT_RANGE, ACCEPT_RANGES, CONTENT_ENCODING};
 use actix_files::NamedFile;
 use std::path::{ PathBuf};
 use serde_json::json;
@@ -209,7 +209,32 @@ pub async fn download_firmware(
         });
     }
 
-    let file_path = PathBuf::from("firmwares").join(&filename);
+    // 检查客户端是否支持 gzip
+    let accept_encoding = req.headers().get("accept-encoding");
+    let client_supports_gzip = accept_encoding
+        .map(|v| v.to_str().unwrap_or("").contains("gzip"))
+        .unwrap_or(false);
+
+    // 查询固件信息
+    let firmware: Option<(bool, String)> = sqlx::query_as(
+        "SELECT is_compressed, download_path FROM firmwares WHERE download_path = ?"
+    )
+        .bind(format!("/firmwares/{}", filename))
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
+
+    let (is_compressed, _download_path) = firmware.unwrap_or((false, "".to_string()));
+
+    // 选择文件路径（压缩版或原版）
+    let base_path = PathBuf::from("firmwares").join(&filename);
+    let file_path = if is_compressed && client_supports_gzip {
+        // 客户端支持 gzip，直接传压缩文件
+        PathBuf::from(format!("{}.gz", base_path.to_string_lossy()))
+    } else {
+        // 不支持或没压缩，传原始文件
+        base_path.clone()
+    };
 
     // 检查文件是否存在
     let metadata = match tokio::fs::metadata(&file_path).await {
@@ -246,18 +271,31 @@ pub async fn download_firmware(
             file.read_exact(&mut buffer).await.unwrap();
 
             // 记录下载进度
-            println!("📥 设备 {} 下载片段: {}-{} / {}", device_id, start, end, file_size);
+            println!("📥 设备 {} 下载片段: {}-{} / {} ({})",
+                     device_id, start, end, file_size,
+                     if is_compressed && client_supports_gzip { "gzip" } else { "raw" }
+            );
 
-            HttpResponse::PartialContent()
+            let mut response = HttpResponse::PartialContent();
+            response
                 .insert_header((CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, file_size)))
-                .insert_header((ACCEPT_RANGES, "bytes"))
-                .body(buffer)
+                .insert_header((ACCEPT_RANGES, "bytes"));
+
+            // 如果是压缩文件，添加 Content-Encoding
+            if is_compressed && client_supports_gzip {
+                response.insert_header((CONTENT_ENCODING, "gzip"));
+            }
+
+            response.body(buffer)
         }
         None => {
             // 普通下载（整个文件）
             match NamedFile::open(file_path) {
                 Ok(file) => {
-                    println!("📥 设备 {} 下载完整固件: {}", device_id, filename);
+                    println!("📥 设备 {} 下载完整固件: {} ({})",
+                             device_id, filename,
+                             if is_compressed && client_supports_gzip { "gzip" } else { "raw" }
+                    );
 
                     // 记录下载日志
                     let _ = sqlx::query(

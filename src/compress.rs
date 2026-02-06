@@ -26,6 +26,13 @@ pub async fn compress_firmware(input_path: &str, output_path: &str) -> (usize, u
     let mut output = File::create(output_path).await.unwrap();
     output.write_all(&compressed_data).await.unwrap();
 
+    println!("压缩: {}KB → {}KB ({:.1}%)",
+             original_size / 1024,
+             compressed_size / 1024,
+             (compressed_size as f64 / original_size as f64) * 100.0
+    );
+
+
     (original_size, compressed_size, checksum)
 }
 
