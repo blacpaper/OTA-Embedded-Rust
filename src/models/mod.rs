@@ -91,3 +91,30 @@ pub struct ApiResponse {
     pub success: bool,
     pub message: String,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct AuthRequest {
+    pub device_id: String,
+    pub signature: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthResponse {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in: i64,  // 秒
+    pub token_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RefreshRequest {
+    pub refresh_token: String,
+}
+
+// 设备预共享密钥（生产环境放数据库或配置文件）
+#[derive(Debug, Clone)]
+pub struct DeviceSecret {
+    pub device_id: String,
+    pub secret: String,  // 预烧录到 STM32 的密钥
+}

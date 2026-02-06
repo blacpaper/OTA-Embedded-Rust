@@ -1,4 +1,4 @@
-use sqlx::{query_as, Pool, Sqlite};
+use sqlx::{Pool, Sqlite};
 use sqlx::sqlite::SqlitePoolOptions;
 use std::fs;
 use regex::Regex;
@@ -23,6 +23,11 @@ impl AppState {
             .execute(&db)
             .await
             .expect("Failed to initialize database");
+
+        sqlx::query(include_str!("../migrations/002_add_secrets.sql"))
+            .execute(&db)
+            .await
+            .expect("Failed to execute 002_add_secrets.sql");
 
         let state = Self { db };
 

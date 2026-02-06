@@ -1,11 +1,13 @@
 pub mod admin;
+pub mod auth;
 
 use actix_web::{web, HttpResponse, Responder, HttpRequest, http::header};
 use actix_files::NamedFile;
 use std::path::{ PathBuf};
-use sqlx::Row;
+use serde_json::json;
 use crate::models::*;
 use crate::state::AppState;
+use crate::jwt;
 
 // 设备注册  Post  /api/register
 pub async fn register_device(
@@ -65,10 +67,24 @@ pub async fn register_device(
 // 检查更新  GET  /api/check
 pub async fn check_update(
     query: web::Query<CheckUpdateQuery>,
+    req: HttpRequest,
     state: web::Data<AppState>,
 ) -> impl Responder {
-    let device_id = &query.device_id;
-    let current_version = &query.version;
+    // 验证 JWT
+    let token = match extract_token(&req) {
+        Some(t) => t,
+        None => return HttpResponse::Unauthorized().json(json!({"error": "Missing token"})),
+    };
+
+    let device_id = match verify_token(&state, &token).await {
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().json(json!({"error": "Invalid token"})),
+    };
+
+    // 验证 device_id 匹配
+    if device_id != query.device_id {
+        return HttpResponse::Forbidden().json(json!({"error": "Token mismatch"}));
+    }
 
     // 1.检查设备是否已经注册
     let device_exists: Option<(String, )> = sqlx::query_as(
@@ -97,9 +113,9 @@ pub async fn check_update(
         .unwrap();
 
     let update_info = match firmware {
-        Some((latest_version, path, notes)) => {
+        Some((latest_version, _path, notes)) => {
             // 判断是否需要更新 （简单字符串比较，实际使用要换用 semver 库）
-            let has_update = latest_version != *current_version;
+            let has_update = latest_version != query.version;
 
             UpdateInfo {
                 has_update,
@@ -133,24 +149,25 @@ fn extract_token(req: &HttpRequest) -> Option<String> {
 
 // 验证Token，返回对应的device_id
 async fn verify_token(state: &AppState, token: &str) -> Option<String> {
-    let result: Option<(String, )> = sqlx::query_as(
-        "SELECT device_id FROM devices WHERE token = ?"
-    )
-        .bind(token)
-        .fetch_optional(&state.db)
-        .await
-        .unwrap();
-
-    result.map(|(id, )| id)
+    match jwt::verify_device_token(token) {
+        Ok(claims) => {
+            // // 可选：检查数据库是否撤销
+            // let revoked: Option<(i64,)> = sqlx::query_as(
+            //     "SELECT 1 FROM revoked_tokens WHERE jti = ?"
+            // )
+            //     .bind(&claims.jti)
+            //     .fetch_optional(&state.db)
+            //     .await
+            //     .unwrap();
+            //
+            // if revoked.is_some() {
+            //     return None;
+            // }
+            Some(claims.sub)
+        }
+        Err(_) => None,
+    }
 }
-
-// 同步包装，用于非async
-// fn verify_token(state: &AppState, token: &str) -> Option<String> {
-//     // 注意：这里需要block_on，实际应该用async版本
-//     tokio::task::block_in_place(|| {
-//         tokio::runtime::Handle::current().block_on(verify_token_db(&state.db, token))
-//     })
-// }
 
 // 下载固件（带Token验证）  GET  /firmwares/{filename}
 pub async fn download_firmware(
@@ -215,6 +232,13 @@ pub async fn download_firmware(
             println!("设备{}下载固件：{}", device_id, filename);
 
             // 记录下载日志，更新设备状态
+            let _ = sqlx::query(
+                "INSERT INTO update_logs (device_id, status, progress) VALUES (?, 'downloading', 0)"
+            )
+                .bind(&device_id)
+                .execute(&state.db)
+                .await;
+
             file.into_response(&req)
         }
         Err(_) => HttpResponse::NotFound().json(ApiResponse {
