@@ -1,7 +1,6 @@
 use actix_web::{web, HttpResponse, Responder};
 use serde::Deserialize;
 use serde_json::json;
-use chrono::Utc;
 use crate::models::*;
 use crate::state::AppState;
 use crate::jwt;

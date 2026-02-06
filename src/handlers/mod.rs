@@ -2,9 +2,12 @@ pub mod admin;
 pub mod auth;
 
 use actix_web::{web, HttpResponse, Responder, HttpRequest, http::header};
+use actix_web::http::header::{CONTENT_RANGE, ACCEPT_RANGES};
 use actix_files::NamedFile;
 use std::path::{ PathBuf};
 use serde_json::json;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use crate::models::*;
 use crate::state::AppState;
 use crate::jwt;
@@ -151,18 +154,6 @@ fn extract_token(req: &HttpRequest) -> Option<String> {
 async fn verify_token(state: &AppState, token: &str) -> Option<String> {
     match jwt::verify_device_token(token) {
         Ok(claims) => {
-            // // 可选：检查数据库是否撤销
-            // let revoked: Option<(i64,)> = sqlx::query_as(
-            //     "SELECT 1 FROM revoked_tokens WHERE jti = ?"
-            // )
-            //     .bind(&claims.jti)
-            //     .fetch_optional(&state.db)
-            //     .await
-            //     .unwrap();
-            //
-            // if revoked.is_some() {
-            //     return None;
-            // }
             Some(claims.sub)
         }
         Err(_) => None,
@@ -175,29 +166,25 @@ pub async fn download_firmware(
     path: web::Path<String>,
     state: web::Data<AppState>,
 ) -> impl Responder {
-    // 1.提取Token
+    // 1. 提取 Token
     let token = match extract_token(&req) {
-        Some(token) => token,
-        None => {
-            return HttpResponse::Unauthorized().json(ApiResponse {
-                success: false,
-                message: "Missing token".to_string(),
-            });
-        }
+        Some(t) => t,
+        None => return HttpResponse::Unauthorized().json(ApiResponse {
+            success: false,
+            message: "Missing token".to_string(),
+        }),
     };
 
-    // 2.验证Token有效性
+    // 2. 验证 Token
     let device_id = match verify_token(&state, &token).await {
-        Some(device_id) => device_id,
-        None => {
-            return HttpResponse::Unauthorized().json(ApiResponse {
-                success: false,
-                message: "Invalid token".to_string(),
-            });
-        }
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().json(ApiResponse {
+            success: false,
+            message: "Invalid token".to_string(),
+        }),
     };
 
-    // 3.检查设备是否存在
+    // 3. 检查设备
     let device: Option<(String,)> = sqlx::query_as(
         "SELECT device_id FROM devices WHERE device_id = ?"
     )
@@ -213,12 +200,10 @@ pub async fn download_firmware(
         });
     }
 
-    // 4.构建文件路径（防止目录遍历攻击）
+    // 4. 安全处理文件名
     let filename = path.into_inner();
-
-    // 只允许 .bin 文件，且不含路径分隔符
-    if !filename.ends_with(".bin") || filename.contains("/") || filename.contains("\\") {
-        return HttpResponse::NotFound().json(ApiResponse {
+    if !filename.ends_with(".bin") || filename.contains('/') || filename.contains('\\') {
+        return HttpResponse::BadRequest().json(ApiResponse {
             success: false,
             message: "Invalid filename".to_string(),
         });
@@ -226,26 +211,87 @@ pub async fn download_firmware(
 
     let file_path = PathBuf::from("firmwares").join(&filename);
 
-    // 5.返回文件
-    match NamedFile::open(file_path) {
-        Ok(file) => {
-            println!("设备{}下载固件：{}", device_id, filename);
-
-            // 记录下载日志，更新设备状态
-            let _ = sqlx::query(
-                "INSERT INTO update_logs (device_id, status, progress) VALUES (?, 'downloading', 0)"
-            )
-                .bind(&device_id)
-                .execute(&state.db)
-                .await;
-
-            file.into_response(&req)
-        }
-        Err(_) => HttpResponse::NotFound().json(ApiResponse {
+    // 检查文件是否存在
+    let metadata = match tokio::fs::metadata(&file_path).await {
+        Ok(m) => m,
+        Err(_) => return HttpResponse::NotFound().json(ApiResponse {
             success: false,
-            message: "Firmware file not found".to_string(),
+            message: "Firmware not found".to_string(),
         }),
+    };
+
+    let file_size = metadata.len();
+
+    // 5. 检查 Range 请求头（断点续传）
+    let range_header = req.headers().get("range");
+
+    match range_header {
+        Some(range_val) => {
+            // 解析 Range: bytes=start-end
+            let range_str = range_val.to_str().unwrap_or("");
+            let (start, end) = parse_range(range_str, file_size);
+
+            if start >= file_size {
+                return HttpResponse::RangeNotSatisfiable()
+                    .insert_header(("Content-Range", format!("bytes */{}", file_size)))
+                    .finish();
+            }
+
+            // 打开文件并定位
+            let mut file = File::open(&file_path).await.unwrap();
+            file.seek(std::io::SeekFrom::Start(start)).await.unwrap();
+
+            let chunk_size = (end - start + 1) as usize;
+            let mut buffer = vec![0u8; chunk_size];
+            file.read_exact(&mut buffer).await.unwrap();
+
+            // 记录下载进度
+            println!("📥 设备 {} 下载片段: {}-{} / {}", device_id, start, end, file_size);
+
+            HttpResponse::PartialContent()
+                .insert_header((CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, file_size)))
+                .insert_header((ACCEPT_RANGES, "bytes"))
+                .body(buffer)
+        }
+        None => {
+            // 普通下载（整个文件）
+            match NamedFile::open(file_path) {
+                Ok(file) => {
+                    println!("📥 设备 {} 下载完整固件: {}", device_id, filename);
+
+                    // 记录下载日志
+                    let _ = sqlx::query(
+                        "INSERT INTO update_logs (device_id, status, progress) VALUES (?, 'downloading', 0)"
+                    )
+                        .bind(&device_id)
+                        .execute(&state.db)
+                        .await;
+
+                    file.into_response(&req)
+                }
+                Err(_) => HttpResponse::NotFound().json(ApiResponse {
+                    success: false,
+                    message: "Firmware file not found".to_string(),
+                }),
+            }
+        }
     }
+}
+
+// 解析 Range 头: bytes=start-end 或 bytes=start-
+fn parse_range(range: &str, file_size: u64) -> (u64, u64) {
+    let range = range.trim_start_matches("bytes=");
+    let parts: Vec<&str> = range.split('-').collect();
+
+    let start = parts[0].parse::<u64>().unwrap_or(0);
+    let end = if parts.len() > 1 && !parts[1].is_empty() {
+        parts[1].parse::<u64>().unwrap_or(file_size - 1)
+    } else {
+        // 如果没有指定 end，返回 4KB 或到文件末尾
+        (start + 4095).min(file_size - 1)
+    };
+
+    (start, end.min(file_size - 1))
 }
 
 // 上报升级进度  POST  /api/progress

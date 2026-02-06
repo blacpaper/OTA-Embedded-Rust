@@ -403,19 +403,3 @@ sqlite3 ota.db ".schema"
 - [ ] 灰度发布（按设备分组）
 - [ ] Web 管理界面
 ```
-
-保存为 `README.md`，然后：
-
-```bash
-git add .
-git commit -m "Phase 3: Add JWT authentication with HMAC-SHA256 signature
-
-- Replace UUID token with JWT (access + refresh)
-- Add HMAC-SHA256 device signature verification
-- Add /api/auth/login, /api/auth/refresh, /api/auth/signature
-- Update all APIs to use JWT Bearer authentication
-- Add device_secrets table for pre-shared keys
-- Update README with complete JWT documentation"
-```
-
-完成！明天继续 **断点续传**！🚀

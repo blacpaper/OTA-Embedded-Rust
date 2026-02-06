@@ -2,6 +2,7 @@ mod models;
 mod handlers;
 mod state;
 mod jwt;
+mod compress;
 
 use actix_web::{web, App, HttpServer};
 use state::AppState;

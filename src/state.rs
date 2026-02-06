@@ -29,6 +29,11 @@ impl AppState {
             .await
             .expect("Failed to execute 002_add_secrets.sql");
 
+        sqlx::query(include_str!("../migrations/003_add_compression.sql"))
+            .execute(&db)
+            .await
+            .expect("Failed to execute 003_add_compression.sql");
+
         let state = Self { db };
 
         // 启动实时自动扫描
@@ -88,18 +93,34 @@ impl AppState {
                 .await?;
 
             if exists.is_none() {
+                let original_path = format!("firmwares/{}", filename);
+                let compressed_path = format!("{}.gz", original_path);
+
+                // 自动压缩
+                let (orig_size, comp_size, checksum) =
+                    crate::compress::compress_firmware(&original_path, &compressed_path).await;
+
                 sqlx::query(
-                    "INSERT INTO firmwares (version, download_path, release_notes, min_old_version)
-                     VALUES (?, ?, ?, ?)"
+                    "INSERT INTO firmwares (version, download_path, release_notes, min_old_version,
+             is_compressed, original_size, compressed_size, checksum)
+             VALUES (?, ?, ?, ?, 1, ?, ?, ?)"
                 )
                     .bind(&version)
                     .bind(format!("/firmwares/{}", filename))
-                    .bind(format!("自动扫描添加: {}", filename))
+                    .bind(format!("自动扫描: {}", filename))
                     .bind("1.0.0")
+                    .bind(orig_size as i64)
+                    .bind(comp_size as i64)
+                    .bind(&checksum)
                     .execute(&self.db)
                     .await?;
 
-                println!("自动添加固件: {} -> 版本 {}", filename, version);
+                println!("添加固件: {} ({}KB → {}KB, {:.1}%)",
+                         filename,
+                         orig_size / 1024,
+                         comp_size / 1024,
+                         (comp_size as f64 / orig_size as f64) * 100.0
+                );
                 added += 1;
             }
         }
