@@ -1,18 +1,19 @@
 use actix_web::{web, HttpResponse, Responder};
 use serde::Deserialize;
-use serde_json::json;
 use crate::models::*;
 use crate::state::AppState;
 use crate::jwt;
 
 #[derive(Deserialize)]
-pub struct TestSigQuery {
+pub struct LoginRequest {
     pub device_id: String,
+    pub signature: String,
+    pub timestamp: i64,
 }
 
-// POST /api/auth/login - 设备登录获取 JWT
+/// POST /api/auth/login - 设备登录获取 JWT
 pub async fn device_login(
-    body: web::Json<AuthRequest>,
+    body: web::Json<LoginRequest>,
     state: web::Data<AppState>,
 ) -> impl Responder {
     // 1. 查询设备密钥
@@ -34,7 +35,7 @@ pub async fn device_login(
         }
     };
 
-    // 2. 验证签名（不跳过！）
+    // 2. 验证HMAC签名（防重放攻击）
     if !crate::jwt::verify_device_signature(&body.device_id, body.timestamp, &body.signature, &secret) {
         return HttpResponse::Unauthorized().json(ApiResponse {
             success: false,
@@ -62,7 +63,7 @@ pub async fn device_login(
     })
 }
 
-// POST /api/auth/refresh - 刷新 Token
+/// POST /api/auth/refresh - 刷新 Token
 pub async fn refresh_token(
     body: web::Json<RefreshRequest>,
 ) -> impl Responder {
@@ -84,56 +85,3 @@ pub async fn refresh_token(
         }),
     }
 }
-
-// GET /api/auth/signature?device_id=xxx
-// 返回计算好的签名（测试用，生产环境删除）
-pub async fn get_test_signature(
-    query: web::Query<TestSigQuery>,
-    state: web::Data<AppState>,
-) -> impl Responder {
-    let timestamp = chrono::Utc::now().timestamp();
-
-    // 先确保 devices 表中有记录
-    let _ = sqlx::query(
-        "INSERT OR IGNORE INTO devices (device_id, token, registered_at) VALUES (?, ?, datetime('now'))"
-    )
-        .bind(&query.device_id)
-        .bind("temp")  // 临时token，后续被JWT替代
-        .execute(&state.db)
-        .await;
-
-    // 查询或创建 secret
-    let secret = match sqlx::query_as::<_, (String,)>(
-        "SELECT secret FROM device_secrets WHERE device_id = ?"
-    )
-        .bind(&query.device_id)
-        .fetch_optional(&state.db)
-        .await
-        .unwrap() {
-            Some((s,)) => s,
-            None => {
-                // 自动创建
-                let new_secret = uuid::Uuid::new_v4().to_string();
-                sqlx::query("INSERT INTO device_secrets (device_id, secret) VALUES (?, ?)")
-                    .bind(&query.device_id)
-                    .bind(&new_secret)
-                    .execute(&state.db)
-                    .await
-                    .unwrap();
-                new_secret
-        }
-    };
-
-    let signature = crate::jwt::generate_signature(&query.device_id, timestamp, &secret);
-
-    HttpResponse::Ok().json(json!({
-        "device_id": query.device_id,
-        "timestamp": timestamp,
-        "signature": signature,
-        "curl": format!(
-            r#"curl -X POST http://localhost:8080/api/auth/login -H 'Content-Type: application/json' -d '{{"device_id":"{}","signature":"{}","timestamp":{}}}'"#,
-            query.device_id, signature, timestamp
-        )
-    }))
-}
-

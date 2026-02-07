@@ -1,0 +1,43 @@
+/* 自定义样式补充 */
+.online {
+    @apply bg-green-100 text-green-800;
+}
+.offline {
+    @apply bg-red-100 text-red-800;
+}
+.updating {
+    @apply bg-yellow-100 text-yellow-800;
+}
+.success {
+    @apply bg-green-100 text-green-800;
+}
+.failed {
+    @apply bg-red-100 text-red-800;
+}
+
+/* 动画 */
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(-10px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+.fade-in {
+    animation: fadeIn 0.3s ease-out;
+}
+
+/* 表格行悬停 */
+tr.hover-row:hover {
+    background-color: #f9fafb;
+}
+
+/* 状态徽章 */
+.status-badge {
+    @apply px-2 py-1 rounded text-xs font-medium;
+}
+
+/* 按钮过渡 */
+button {
+    transition: all 0.2s;
+}
+button:active {
+    transform: scale(0.95);
+}

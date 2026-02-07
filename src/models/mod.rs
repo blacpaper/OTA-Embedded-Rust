@@ -59,15 +59,6 @@ pub struct UpdateInfo {
     pub release_notes: Option<String>,
 }
 
-// 固件版本信息 （暂时硬编码，后续可改数据库）
-#[derive(Debug, Clone)]
-pub struct FirmwareVersion {
-    pub version: String,
-    pub download_path: String,
-    pub release_notes: String,
-    pub min_old_version: String,
-}
-
 // 进度上报请求
 #[derive(Deserialize, Debug)]
 pub struct ProgressRequest {
@@ -92,13 +83,6 @@ pub struct ApiResponse {
     pub message: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AuthRequest {
-    pub device_id: String,
-    pub signature: String,
-    pub timestamp: i64,
-}
-
 #[derive(Debug, Serialize)]
 pub struct AuthResponse {
     pub access_token: String,
@@ -112,9 +96,20 @@ pub struct RefreshRequest {
     pub refresh_token: String,
 }
 
-// 设备预共享密钥（生产环境放数据库或配置文件）
-#[derive(Debug, Clone)]
-pub struct DeviceSecret {
-    pub device_id: String,
-    pub secret: String,  // 预烧录到 STM32 的密钥
+#[derive(Debug, Deserialize)]
+pub struct DeltaCheckQuery {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeltaCheckResponse {
+    pub has_patch: bool,
+    pub download_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeltaDownloadQuery {
+    pub from: String,
+    pub to: String,
 }

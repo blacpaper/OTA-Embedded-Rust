@@ -32,10 +32,5 @@ pub async fn compress_firmware(input_path: &str, output_path: &str) -> (usize, u
              (compressed_size as f64 / original_size as f64) * 100.0
     );
 
-
     (original_size, compressed_size, checksum)
-}
-
-pub fn get_compressed_path(original: &str) -> String {
-    format!("{}.gz", original)
 }
