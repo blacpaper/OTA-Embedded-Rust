@@ -27,14 +27,14 @@ pub struct BatchTargetRequest {
     pub target_version: String,
 }
 
-// GET /admin - Web 管理界面
+/// GET /admin - Web 管理界面
 pub async fn web_panel() -> impl Responder {
     HttpResponse::Ok()
         .content_type("text/html; charset=utf-8")
         .body(include_str!("../../static/index.html"))
 }
 
-// GET /admin/devices - 获取所有设备
+/// GET /admin/devices - 获取所有设备
 pub async fn list_devices(state: web::Data<AppState>) -> impl Responder {
     #[derive(sqlx::FromRow, serde::Serialize)]
     struct DeviceInfo {
@@ -60,7 +60,7 @@ pub async fn list_devices(state: web::Data<AppState>) -> impl Responder {
     HttpResponse::Ok().json(devices)
 }
 
-// GET /admin/logs/recent - 获取最近30分钟日志
+/// GET /admin/logs/recent - 获取最近30分钟日志
 pub async fn recent_logs(state: web::Data<AppState>) -> impl Responder {
     #[derive(sqlx::FromRow, serde::Serialize)]
     struct LogInfo {
@@ -85,7 +85,7 @@ pub async fn recent_logs(state: web::Data<AppState>) -> impl Responder {
     HttpResponse::Ok().json(logs)
 }
 
-// GET /admin/device/{id}/history - 获取设备升级历史
+/// GET /admin/device/{id}/history - 获取设备升级历史
 pub async fn device_history(
     path: web::Path<String>,
     state: web::Data<AppState>,
@@ -117,7 +117,7 @@ pub async fn device_history(
     HttpResponse::Ok().json(history)
 }
 
-// POST /admin/device/target - 设置目标版本（强制升级/回滚）
+/// POST /admin/device/target - 设置目标版本（强制升级/回滚）
 pub async fn set_target_version(
     body: web::Json<SetTargetRequest>,
     state: web::Data<AppState>,
@@ -159,7 +159,7 @@ pub async fn set_target_version(
     }
 }
 
-// POST /admin/firmwares - 手动添加固件
+/// POST /admin/firmwares - 手动添加固件
 pub async fn add_firmware(
     body: web::Json<AddFirmwareRequest>,
     state: web::Data<AppState>,
@@ -187,7 +187,7 @@ pub async fn add_firmware(
     }
 }
 
-// POST /admin/scan - 手动触发扫描
+/// POST /admin/scan - 手动触发扫描
 pub async fn trigger_scan(state: web::Data<AppState>) -> impl Responder {
     match state.scan_firmwares().await {
         Ok(n) => HttpResponse::Ok().json(ApiResponse {
@@ -201,7 +201,7 @@ pub async fn trigger_scan(state: web::Data<AppState>) -> impl Responder {
     }
 }
 
-// GET /admin/firmwares - 列出所有固件
+/// GET /admin/firmwares - 列出所有固件
 pub async fn list_firmwares(state: web::Data<AppState>) -> impl Responder {
     #[derive(sqlx::FromRow, serde::Serialize)]
     struct FirmwareInfo {
@@ -259,7 +259,7 @@ pub async fn batch_set_target(
     }))
 }
 
-// POST /admin/devices/batch-rollback - 批量回滚到上一版本
+/// POST /admin/devices/batch-rollback - 批量回滚到上一版本
 pub async fn batch_rollback(
     body: web::Json<Vec<String>>, // device_ids
     state: web::Data<AppState>,
@@ -318,7 +318,7 @@ pub async fn batch_rollback(
     }))
 }
 
-// POST /admin/firmwares/upload - 上传固件文件
+/// POST /admin/firmwares/upload - 上传固件文件
 pub async fn upload_firmware(
     mut payload: Multipart,
     state: web::Data<AppState>,
@@ -413,7 +413,7 @@ pub async fn upload_firmware(
     }
 }
 
-// GET /admin/stats - 获取统计数据
+/// GET /admin/stats - 获取统计数据
 pub async fn get_stats(state: web::Data<AppState>) -> impl Responder {
     // 在线设备数（2分钟内活跃）
     let online_count: i64 = sqlx::query_scalar(
